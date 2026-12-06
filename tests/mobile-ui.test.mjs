@@ -6,7 +6,7 @@ import { transformSync } from 'esbuild';
 // Exercise the real UI handlers without a gateway, native agent, or browser socket.
 const source = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
 const handlers = source.slice(source.indexOf('const isFnKey ='), source.indexOf('\n\nasync function api(')) + '\n' + source.slice(source.indexOf('  function clearFn('), source.indexOf('  function sendKey(')) + source.slice(source.indexOf('  function sendCharacter('), source.indexOf('  function toggleModifier(')) + source.slice(source.indexOf('  function videoPoint('), source.indexOf('  if (loading) return'));
-function fixture(videoFill = false) {
+function fixture(videoFill = false, touchMode = 'direct') {
   const sent = [];
   const refs = {
     videoRef: { current: { sendInput: value => sent.push(value) } },
@@ -18,10 +18,13 @@ function fixture(videoFill = false) {
     pressedButtons: { current: new Set() },
     pointerStartedHere: { current: false },
     rawMoves: { current: false },
+    viewerRef: { current: null },
+    zoom: { current: { scale: 1, x: 0, y: 0 } },
+    trackpadCursor: { current: { x: .5, y: .5 } },
   };
   class Video {}
   const code = transformSync(handlers, { loader: 'ts', format: 'cjs' }).code;
-  const api = new Function(...Object.keys(refs), 'HTMLVideoElement', 'setModifiers', 'setFnArmed', 'modifiers', 'mode', 'status', 'videoFill', 'mobileKeys', 'viewMode', 'hostPlatform', 'videoModifierCodes', `${code}; return { pointerDown, pointerMove, pointerUp, releaseVideoInput, videoPoint, videoKey, toggleFn, sendCharacter };`)(...Object.values(refs), Video, () => {}, () => {}, [], 'video', 'connected', videoFill, false, 'normal', 'darwin', {});
+  const api = new Function(...Object.keys(refs), 'HTMLVideoElement', 'setModifiers', 'setFnArmed', 'setZoomScale', 'modifiers', 'mode', 'status', 'videoFill', 'mobileKeys', 'viewMode', 'hostPlatform', 'videoModifierCodes', 'touchMode', `${code}; return { pointerDown, pointerMove, pointerUp, releaseVideoInput, videoPoint, videoKey, toggleFn, sendCharacter };`)(...Object.values(refs), Video, () => {}, () => {}, () => {}, [], 'video', 'connected', videoFill, false, 'normal', 'darwin', {}, touchMode);
   const captures = new Set();
   const target = { width: 1920, height: 1080, focus() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 240 }), setPointerCapture: id => captures.add(id), hasPointerCapture: id => captures.has(id), releasePointerCapture: id => captures.delete(id) };
   const event = (id, x, y, pointerType = 'touch', buttons = 0) => ({ pointerId: id, clientX: x, clientY: y, currentTarget: target, pointerType, buttons, preventDefault() {} });
@@ -46,6 +49,35 @@ test('touch tap clicks once; movement starts a drag and up releases it', () => {
     { type: 'move', x: 190 / 320, y: .5 },
     { type: 'button', button: 'left', down: false },
   ]);
+});
+test('a long press without moving right-clicks, as in Moonlight direct touch', () => {
+  const f = fixture();
+  f.pointerDown(f.event(1, 160, 120));
+  f.refs.gesture.current.started -= 700;
+  f.pointerUp(f.event(1, 160, 120));
+  assert.deepEqual(f.sent.filter(v => v.type === 'button'), [{ type: 'button', button: 'right', down: true }, { type: 'button', button: 'right', down: false }]);
+});
+test('trackpad touch moves the pointer relatively, taps click in place, hold-then-slide drags', () => {
+  const f = fixture(false, 'trackpad');
+  // Letterbox works as trackpad surface; a tap clicks where the pointer already is.
+  f.pointerDown(f.event(1, 160, 10)); f.pointerUp(f.event(1, 160, 10));
+  assert.deepEqual(f.sent, [{ type: 'button', button: 'left', down: true }, { type: 'button', button: 'left', down: false }]);
+  f.sent.length = 0;
+  f.pointerDown(f.event(2, 100, 100));
+  f.pointerMove(f.event(2, 104, 100));
+  assert.deepEqual(f.sent, [], 'no movement inside tap bounds');
+  f.pointerMove(f.event(2, 120, 100));
+  const move = f.sent.at(-1);
+  assert.equal(move.type, 'move');
+  assert.ok(move.x > .5 && move.y === .5, 'pointer moved right from the centre, not to the finger');
+  f.pointerUp(f.event(2, 120, 100));
+  assert.equal(f.sent.some(v => v.type === 'button'), false, 'a slide does not click');
+  f.sent.length = 0;
+  f.pointerDown(f.event(3, 100, 100));
+  f.refs.gesture.current.started -= 700;
+  f.pointerMove(f.event(3, 130, 100));
+  f.pointerUp(f.event(3, 130, 100));
+  assert.deepEqual(f.sent.filter(v => v.type === 'button'), [{ type: 'button', button: 'left', down: true }, { type: 'button', button: 'left', down: false }]);
 });
 test('two quick touch taps emit two full left clicks for the native double-click counter', () => {
   const f = fixture();

@@ -18,7 +18,7 @@ function fixture(session = async () => ({ authenticated: true })) {
     canvasRef: ref(element), mediaRef: ref(element),
     videoRef: ref(null), intentional: ref(false),
     retryTimer: ref(null), retryCount: ref(0), connectedAt: ref(0), noRetry: ref(false),
-    hevcFallbackReason: ref(''), qualityRef: ref('balanced'),
+    hevcFallbackReason: ref(''), qualityRef: ref('balanced'), latencyRef: ref('balanced'),
   };
   class Client {
     renderMode = 'canvas';

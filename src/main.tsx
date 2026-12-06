@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
-import { VideoClient, cursorStyle, type Quality } from './video';
+import { VideoClient, cursorStyle, type LatencyMode, type Quality } from './video';
 import { StatsPanel } from './StatsPanel';
 import { Arrow, Chart, Dots, Expand, Keyboard, LogOut, Logo, Monitor, Play, Power, Shield, Sliders, TextIcon } from './icons';
 import './style.css';
@@ -25,9 +25,22 @@ const splitQuality = (value: Quality) => { const [resolution, fps] = value.split
 
 const videoSpecialCodes = { Escape: 'Escape', Tab: 'Tab', Return: 'Enter', Backspace: 'Backspace', Delete: 'Delete', Left: 'ArrowLeft', Up: 'ArrowUp', Right: 'ArrowRight', Down: 'ArrowDown' } as const;
 type SpecialKey = keyof typeof videoSpecialCodes;
+const toolbarKeys: readonly [SpecialKey, string][] = [['Escape', 'Esc'], ['Tab', 'Tab'], ['Return', '↵'], ['Backspace', '⌫'], ['Left', '←'], ['Up', '↑'], ['Down', '↓'], ['Right', '→']];
+// Pinch zoom of the remote desktop on touch screens (the page itself never zooms).
+const MAX_ZOOM = 5;
+type Zoom = { scale: number; x: number; y: number };
+type TouchGesture = { multi: boolean; moved: boolean; started: number; mode?: 'pinch' | 'scroll'; dist?: number; midX?: number; midY?: number; from?: Zoom; last?: { x: number; y: number } };
+type TouchMode = 'direct' | 'trackpad';
+// Touch screens without a mouse get the touch-mode choice.
+const coarsePointer = globalThis.matchMedia?.('(any-pointer: coarse)').matches === true;
+// Keyboard Lock API (Chromium, secure contexts): not in the TypeScript DOM library yet.
+type KeyboardLock = { lock?: (codes?: string[]) => Promise<void>; unlock?: () => void };
+const keyboardApi = () => (navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
 const videoModifierCodes = { Command: 'MetaLeft', Control: 'ControlLeft', Option: 'AltLeft', Shift: 'ShiftLeft' } as const;
 type ModifierKey = keyof typeof videoModifierCodes;
 const isFnKey = (event: React.KeyboardEvent) => event.key === 'Fn' || event.key === 'FnLock' || event.code === 'Fn' || event.code === 'FnLock';
+// Moonlight's long-press threshold: held this long without moving, a touch right-clicks (or starts a trackpad drag).
+const LONG_PRESS_MS = 650;
 // Physical modifier keys and the event flag that says whether one of them is really held right now.
 const heldModifierFlags = { ShiftLeft: 'shiftKey', ShiftRight: 'shiftKey', ControlLeft: 'ctrlKey', ControlRight: 'ctrlKey', AltLeft: 'altKey', AltRight: 'altKey', MetaLeft: 'metaKey', MetaRight: 'metaKey' } as const;
 type ModifierFlags = Pick<MouseEvent, 'shiftKey' | 'ctrlKey' | 'altKey' | 'metaKey'>;
@@ -71,6 +84,15 @@ function App() {
     } catch { return '1080p30'; }
   });
   const qualityRef = useRef(quality);
+  const [latencyMode, setLatencyMode] = useState<LatencyMode>(() => { try { return localStorage.getItem('remotecontrol-latency') === 'low' ? 'low' : 'balanced'; } catch { return 'balanced'; } });
+  const latencyRef = useRef(latencyMode);
+  function changeLatency(value: LatencyMode) {
+    latencyRef.current = value;
+    setLatencyMode(value);
+    // Applies to the running stream at once: only the client-side jitter cushion changes, no reconnect.
+    if (videoRef.current) videoRef.current.latencyMode = value;
+    try { localStorage.setItem('remotecontrol-latency', value); } catch { /* preference is optional */ }
+  }
   const [qualityOpen, setQualityOpen] = useState(false);
   const [draftQuality, setDraftQuality] = useState<Quality>(quality);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -119,14 +141,24 @@ function App() {
   // True while pointerrawupdate (unthrottled, sent as the OS reports it) carries mouse moves instead of pointermove.
   const rawMoves = useRef(false);
   const touches = useRef(new Map<number, { x: number; y: number; startX: number; startY: number }>());
-  const gesture = useRef({ multi: false, moved: false, started: 0 });
+  const gesture = useRef<TouchGesture>({ multi: false, moved: false, started: 0 });
+  const viewerRef = useRef<HTMLDivElement>(null);
+  const zoom = useRef<Zoom>({ scale: 1, x: 0, y: 0 });
+  const [zoomScale, setZoomScale] = useState(1);
+  const [touchMode, setTouchMode] = useState<TouchMode>(() => { try { return localStorage.getItem('remotecontrol-touch') === 'trackpad' ? 'trackpad' : 'direct'; } catch { return 'direct'; } });
+  const trackpadCursor = useRef({ x: 0.5, y: 0.5 });
+  const [keyboardLocked, setKeyboardLocked] = useState(false);
+  const keyboardLockedRef = useRef(false);
   const composing = useRef(false);
   const [signingIn, setSigningIn] = useState(false);
 
   // visualViewport follows the soft keyboard on browsers where dvh does not.
   useEffect(() => {
     const viewport = window.visualViewport;
-    const resize = () => document.documentElement.style.setProperty('--viewport-height', `${viewport?.height ?? window.innerHeight}px`);
+    const resize = () => {
+      document.documentElement.style.setProperty('--viewport-height', `${viewport?.height ?? window.innerHeight}px`);
+      requestAnimationFrame(() => { const { scale, x, y } = zoom.current; if (scale > 1) setZoom(scale, x, y); });
+    };
     resize();
     viewport?.addEventListener('resize', resize);
     window.addEventListener('resize', resize);
@@ -174,7 +206,9 @@ function App() {
     const shell = shellRef.current;
     const changed = () => {
       releaseVideoInput();
-      setViewMode(shellRef.current && document.fullscreenElement === shellRef.current ? 'fullscreen' : 'normal');
+      const full = !!shellRef.current && document.fullscreenElement === shellRef.current;
+      updateKeyboardLock(full);
+      setViewMode(full ? 'fullscreen' : 'normal');
       setControlsHidden(false);
       setViewNotice('');
       if (!document.fullscreenElement) requestAnimationFrame(() => fullscreenButtonRef.current?.focus({ preventScroll: true }));
@@ -183,13 +217,49 @@ function App() {
     return () => {
       ++viewRequest.current;
       document.removeEventListener('fullscreenchange', changed);
+      updateKeyboardLock(false);
       if (shell && document.fullscreenElement === shell) void document.exitFullscreen().catch(() => {});
     };
   }, [authenticated, loading]);
 
+  // Keep a phone or laptop screen from dimming and locking mid-session (Selkies does the same). The browser drops the
+  // lock whenever the page is hidden, so it is taken again on return. Needs HTTPS or localhost.
+  useEffect(() => {
+    if (status !== 'connected' || !('wakeLock' in navigator)) return;
+    let sentinel: WakeLockSentinel | undefined, pending = false, active = true;
+    const acquire = () => {
+      if (!active || pending || sentinel || document.hidden) return;
+      pending = true;
+      navigator.wakeLock.request('screen').then((lock) => {
+        if (!active) { void lock.release().catch(() => {}); return; }
+        sentinel = lock;
+        lock.addEventListener('release', () => { if (sentinel === lock) sentinel = undefined; });
+      }).catch(() => { /* denied (battery saver, permissions policy): the screen may sleep */ }).finally(() => { pending = false; });
+    };
+    acquire();
+    document.addEventListener('visibilitychange', acquire);
+    return () => { active = false; document.removeEventListener('visibilitychange', acquire); void sentinel?.release().catch(() => {}); };
+  }, [status]);
+
+  // A hidden tab pauses the video at the gateway instead of downloading frames nobody sees; it resumes from a fresh
+  // keyframe, so coming back shows the live desktop at once instead of replaying a backlog.
+  useEffect(() => {
+    if (status !== 'connected') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const changed = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      if (document.hidden) timer = setTimeout(() => { if (document.hidden) videoRef.current?.setBackground(true); }, 250);
+      else videoRef.current?.setBackground(false);
+    };
+    document.addEventListener('visibilitychange', changed);
+    return () => { if (timer) clearTimeout(timer); document.removeEventListener('visibilitychange', changed); };
+  }, [status]);
+
   useEffect(() => {
     if (!authenticated || status === 'idle') void exitViewing();
   }, [authenticated, status]);
+
+  useEffect(() => { resetZoom(); }, [status, videoFill, viewMode]);
 
   useEffect(() => {
     if (status !== 'connected') return;
@@ -198,7 +268,9 @@ function App() {
       if (!videoPoint(target, event.clientX, event.clientY)?.inside) return;
       event.preventDefault();
       releaseStaleModifiers(event);
-      videoRef.current?.sendInput({ type: 'wheel', dy: event.deltaY });
+      // The host scrolls in pixels; Firefox mouse wheels report lines (and some devices pages).
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 33 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? target.clientHeight || 800 : 1;
+      videoRef.current?.sendInput({ type: 'wheel', dy: event.deltaY * unit });
     };
     const canvas = canvasRef.current;
     const video = mediaRef.current;
@@ -395,6 +467,7 @@ function App() {
       }
     }, mediaRef.current);
     client.onCursor = (cursor) => { if (videoRef.current === client) setVideoCursor(cursorStyle(cursor)); };
+    client.latencyMode = latencyRef.current;
     videoRef.current = client;
     void client.connect(selectedQuality, forcedCodec ?? (hevcVideo ? undefined : 'h264'), hevcCodecString, hevcMseVideo, localCursor).catch((error) => {
       if (videoRef.current !== client) return;
@@ -510,7 +583,10 @@ function App() {
     if (status !== 'connected') return;
     if (event.pointerType !== 'touch') releaseStaleModifiers(event);
     event.preventDefault();
-    if (!videoPoint(event.currentTarget, event.clientX, event.clientY)?.inside) return;
+    const trackpad = event.pointerType === 'touch' && touchMode === 'trackpad';
+    const start = videoPoint(event.currentTarget, event.clientX, event.clientY);
+    // A trackpad works anywhere on the viewer, letterbox included; direct touch must land on the image.
+    if (!start || (!start.inside && !trackpad)) return;
     if (!mobileKeys) event.currentTarget.focus({ preventScroll: true });
     event.currentTarget.setPointerCapture(event.pointerId);
     if (event.pointerType !== 'touch') {
@@ -521,8 +597,8 @@ function App() {
     }
     if (!touches.current.size) gesture.current = { multi: false, moved: false, started: Date.now() };
     touches.current.set(event.pointerId, { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY });
-    if (touches.current.size === 1) videoPosition(event);
-    else { gesture.current.multi = true; syncVideoButtons(0); }
+    if (touches.current.size === 1) { if (!trackpad) videoPosition(event); }
+    else { gesture.current.multi = true; syncVideoButtons(0); if (touches.current.size === 2) startPinch(); }
   }
 
   function pointerMove(event: React.PointerEvent<HTMLCanvasElement | HTMLVideoElement>) {
@@ -535,10 +611,21 @@ function App() {
     if (!touch) return;
     event.preventDefault();
     const dy = event.clientY - touch.y;
+    const wasMoved = gesture.current.moved;
     touch.x = event.clientX; touch.y = event.clientY;
     if (Math.hypot(touch.x - touch.startX, touch.y - touch.startY) > 8) gesture.current.moved = true;
+    if (!gesture.current.multi && touchMode === 'trackpad') { trackpadMove(event, touch, wasMoved); return; }
     if (gesture.current.multi) {
-      if (touches.current.size === 2 && gesture.current.moved) videoRef.current?.sendInput({ type: 'wheel', dy: -dy / 2 });
+      // Two fingers: spreading/closing zooms the local view (and pans with the midpoint); moving together scrolls.
+      if (touches.current.size !== 2) return;
+      const g = gesture.current;
+      const pair = pinchPair();
+      if (!g.mode && g.dist && pair) {
+        if (Math.abs(Math.log(pair.dist / g.dist)) > 0.12) { g.mode = 'pinch'; g.moved = true; }
+        else if (Math.hypot(pair.midX - g.midX!, pair.midY - g.midY!) > 10) g.mode = 'scroll';
+      }
+      if (g.mode === 'pinch' && pair) applyPinch(pair);
+      else if (g.mode === 'scroll' && gesture.current.moved) videoRef.current?.sendInput({ type: 'wheel', dy: -dy / 2 });
     } else if (gesture.current.moved && Date.now() - gesture.current.started >= 120) {
       if (!pressedButtons.current.has('left')) {
         const start = videoPoint(event.currentTarget, touch.startX, touch.startY);
@@ -554,15 +641,114 @@ function App() {
       if (status === 'connected') releaseStaleModifiers(event);
       syncVideoButtons(event.buttons); if (!event.buttons) pointerStartedHere.current = false;
     } else if (touches.current.delete(event.pointerId) && !touches.current.size) {
-      const { multi, moved, started } = gesture.current;
+      const { multi, moved, started, mode } = gesture.current;
+      if (mode === 'pinch') { const { scale, x, y } = zoom.current; if (scale < 1.05) resetZoom(); else { setZoom(scale, x, y); setZoomScale(scale); } }
       if (!moved && (!multi || Date.now() - started < 500)) {
-        const button = multi ? 'right' : 'left';
+        // Two-finger tap or a long press without moving (Moonlight: 650 ms) right-clicks; a tap left-clicks.
+        const button = multi || Date.now() - started >= LONG_PRESS_MS ? 'right' : 'left';
         videoRef.current?.sendInput({ type: 'button', button, down: true });
         videoRef.current?.sendInput({ type: 'button', button, down: false });
       }
       syncVideoButtons(0);
     }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  }
+
+  /**
+   * Trackpad touch mode (as in Moonlight's relative touch): the finger moves the remote pointer from where it is, so
+   * small targets can be hit precisely; tap clicks at the pointer, hold still then slide drags.
+   */
+  function trackpadMove(event: React.PointerEvent<HTMLCanvasElement | HTMLVideoElement>, touch: { x: number; y: number; startX: number; startY: number }, wasMoved: boolean) {
+    const g = gesture.current;
+    if (!g.moved) return; // still within tap bounds: no jitter before a click
+    if (!wasMoved && Date.now() - g.started >= LONG_PRESS_MS) syncVideoButtons(1, true);
+    const from = g.last ?? { x: touch.startX, y: touch.startY };
+    g.last = { x: touch.x, y: touch.y };
+    const image = shownImage(event.currentTarget);
+    if (!image) return;
+    const dx = touch.x - from.x, dy = touch.y - from.y;
+    // Slow strokes are fine control, fast flicks cross the screen.
+    const gain = Math.min(2.2, Math.max(0.6, 0.6 + Math.hypot(dx, dy) * 0.12));
+    const cursor = trackpadCursor.current;
+    cursor.x = Math.max(0, Math.min(1, cursor.x + dx * gain / image.width));
+    cursor.y = Math.max(0, Math.min(1, cursor.y + dy * gain / image.height));
+    videoRef.current?.sendInput({ type: 'move', x: cursor.x, y: cursor.y });
+    followCursor(image, cursor);
+  }
+  /** The displayed image rectangle in client pixels (zoom, Fit/Fill and letterbox applied). */
+  function shownImage(target: HTMLCanvasElement | HTMLVideoElement) {
+    const rect = target.getBoundingClientRect();
+    const width = target instanceof HTMLVideoElement ? target.videoWidth : target.width;
+    const height = target instanceof HTMLVideoElement ? target.videoHeight : target.height;
+    if (!width || !height || !rect.width || !rect.height) return;
+    const scale = (videoFill ? Math.max : Math.min)(rect.width / width, rect.height / height);
+    return { left: rect.left + (rect.width - width * scale) / 2, top: rect.top + (rect.height - height * scale) / 2, width: width * scale, height: height * scale };
+  }
+  /** While zoomed, pan so the trackpad pointer never leaves the visible part of the desktop. */
+  function followCursor(image: { left: number; top: number; width: number; height: number }, cursor: { x: number; y: number }) {
+    const { scale, x, y } = zoom.current;
+    const stage = viewerRef.current?.parentElement;
+    if (scale <= 1 || !stage) return;
+    const view = stage.getBoundingClientRect(), margin = 48;
+    const px = image.left + cursor.x * image.width, py = image.top + cursor.y * image.height;
+    const shiftX = px < view.left + margin ? view.left + margin - px : px > view.right - margin ? view.right - margin - px : 0;
+    const shiftY = py < view.top + margin ? view.top + margin - py : py > view.bottom - margin ? view.bottom - margin - py : 0;
+    if (shiftX || shiftY) setZoom(scale, x + shiftX, y + shiftY);
+  }
+
+  function pinchPair() {
+    const [a, b] = touches.current.values();
+    if (!a || !b) return;
+    return { dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), midX: (a.x + b.x) / 2, midY: (a.y + b.y) / 2 };
+  }
+  function startPinch() {
+    const pair = pinchPair();
+    if (pair) Object.assign(gesture.current, { ...pair, from: { ...zoom.current } });
+  }
+  /** Scales around the starting midpoint and follows the fingers, like a photo viewer. */
+  function applyPinch(pair: { dist: number; midX: number; midY: number }) {
+    const g = gesture.current, from = g.from, stage = viewerRef.current?.parentElement;
+    if (!from || !g.dist || !stage) return;
+    const rect = stage.getBoundingClientRect();
+    const scale = Math.min(MAX_ZOOM, Math.max(1, from.scale * pair.dist / g.dist));
+    const contentX = (g.midX! - rect.left - from.x) / from.scale, contentY = (g.midY! - rect.top - from.y) / from.scale;
+    setZoom(scale, pair.midX - rect.left - contentX * scale, pair.midY - rect.top - contentY * scale);
+  }
+  /** Writes the transform straight to the element: no React render per touch move. Pan is clamped to the stage. */
+  function setZoom(scale: number, x: number, y: number) {
+    const viewer = viewerRef.current;
+    if (!viewer) return;
+    const width = viewer.clientWidth, height = viewer.clientHeight;
+    x = Math.min(0, Math.max(width * (1 - scale), x));
+    y = Math.min(0, Math.max(height * (1 - scale), y));
+    zoom.current = { scale, x, y };
+    viewer.style.transform = scale > 1 ? `translate3d(${x}px, ${y}px, 0) scale(${scale})` : '';
+    viewer.classList.toggle('zoomed', scale > 1);
+  }
+  /** In browser fullscreen, hold Escape, Alt+Tab, Ctrl+W and the like for the remote (Keyboard Lock API, Chromium). */
+  function updateKeyboardLock(full: boolean) {
+    const keyboard = keyboardApi();
+    if (!full) {
+      if (keyboardLockedRef.current) keyboard?.unlock?.();
+      keyboardLockedRef.current = false;
+      setKeyboardLocked(false);
+      return;
+    }
+    keyboard?.lock?.().then(() => {
+      if (!shellRef.current || document.fullscreenElement !== shellRef.current) { keyboard.unlock?.(); return; }
+      keyboardLockedRef.current = true;
+      setKeyboardLocked(true);
+    }).catch(() => { /* not granted: Escape keeps leaving fullscreen */ });
+  }
+  function changeTouchMode(value: TouchMode) {
+    releaseVideoInput();
+    setTouchMode(value);
+    try { localStorage.setItem('remotecontrol-touch', value); } catch { /* preference is optional */ }
+  }
+  function resetZoom() {
+    zoom.current = { scale: 1, x: 0, y: 0 };
+    if (viewerRef.current) { viewerRef.current.style.transform = ''; viewerRef.current.classList.remove('zoomed'); }
+    setZoomScale(1);
   }
 
   function syncVideoButtons(buttons: number, allowPress = false) {
@@ -675,7 +861,8 @@ function App() {
       else if (clipboardOpen) { setClipboardOpen(false); clipboardButtonRef.current?.focus({ preventScroll: true }); }
       else if (mobileKeys) { inputRef.current?.blur(); setMobileKeys(false); keyboardButtonRef.current?.focus({ preventScroll: true }); }
       else if (moreOpen) { setMoreOpen(false); moreButtonRef.current?.focus(); }
-      else if (viewMode !== 'normal') void exitViewing();
+      // With the keyboard locked, Escape belongs to the remote desktop; holding it leaves fullscreen.
+      else if (viewMode !== 'normal' && !(keyboardLocked && viewMode === 'fullscreen')) void exitViewing();
       else return;
       escapeHandled.current = true;
       event.preventDefault(); event.stopPropagation();
@@ -684,7 +871,7 @@ function App() {
     {viewMode !== 'normal' && <div className="view-controls" aria-label="Viewing controls">
       <span role="status">{viewMode === 'theater' ? 'Theater' : 'Fullscreen'} · Keyboard {mobileKeys ? 'open' : 'closed'}</span>
       <button ref={controlsButtonRef} aria-controls="remote-controls" aria-expanded={!controlsHidden} onClick={() => { releaseVideoInput(); if (!controlsHidden) { setMoreOpen(false); setClipboardOpen(false); inputRef.current?.blur(); setMobileKeys(false); } setControlsHidden(!controlsHidden); }}> {controlsHidden ? 'Show controls' : 'Hide controls'}</button>
-      <button onClick={() => void exitViewing()}>Exit · Esc</button>
+      <button onClick={() => void exitViewing()}>{keyboardLocked && viewMode === 'fullscreen' ? 'Exit · hold Esc' : 'Exit · Esc'}</button>
     </div>}
     {viewNotice && <p className="view-notice" role="status">{viewNotice}</p>}
     <header className="topbar">
@@ -694,7 +881,7 @@ function App() {
       </div>
     </header>
     <section className="stage">
-      <div className="viewer" aria-label="Remote desktop">
+      <div ref={viewerRef} className="viewer" aria-label="Remote desktop">
         <canvas ref={canvasRef} className="video-canvas" style={{ display: videoPlayback === 'canvas' ? 'block' : 'none', cursor: videoCursor || undefined }} tabIndex={0}
           aria-label="Remote desktop video"
           onPointerMove={pointerMove} onPointerDown={pointerDown} onPointerUp={pointerUp}
@@ -721,6 +908,7 @@ function App() {
         {status !== 'connecting' && <button className="primary connect-cta" onClick={connect}><Play className="icon" />{status === 'disconnected' ? 'Reconnect to desktop' : 'Connect to desktop'}</button>}
         <p className="connection-safety">Private access · Use HTTPS or a trusted VPN</p>
       </div></div>}
+      {zoomScale > 1 && status === 'connected' && <button className="zoom-reset" onClick={resetZoom} aria-label="Reset zoom">{zoomScale.toFixed(1)}× · Reset</button>}
       {statsOpen && nerdStatsAllowed && <StatsPanel client={status === 'connected' ? videoRef.current : null} quality={presetLabel} onClose={() => setStatsOpen(false)} />}
     </section>
     {clipboardOpen && <section className="clipboard-panel" aria-labelledby="clipboard-title"><div className="panel-heading"><strong id="clipboard-title">Send text</strong><button className="icon-button" onClick={() => { setClipboardOpen(false); clipboardButtonRef.current?.focus({ preventScroll: true }); }} aria-label="Close clipboard">×</button></div><textarea aria-label="Text to send to desktop" autoFocus value={clipboard} onChange={(event) => setClipboard(event.target.value)} placeholder="Paste text here" /><button disabled={status !== 'connected' || !clipboard.trim()} onClick={() => { void videoRef.current?.sendText(clipboard); setClipboardOpen(false); clipboardButtonRef.current?.focus({ preventScroll: true }); }}>Send to desktop</button></section>}
@@ -736,6 +924,7 @@ function App() {
       <div id="more-controls" className="more-controls" hidden={!moreOpen && !mobileKeys}>
       <div className="toolbar-group secondary-controls" hidden={!moreOpen}>
         <label className="quality-label">View <select aria-label="Video sizing" value={videoFill ? 'fill' : 'fit'} onChange={(event) => { releaseVideoInput(); setVideoFill(event.target.value === 'fill'); }}><option value="fit">Fit — full frame</option><option value="fill">Fill — crop</option></select></label>
+        {coarsePointer && <label className="quality-label">Touch <select aria-label="Touch mode" value={touchMode} onChange={(event) => changeTouchMode(event.target.value as TouchMode)}><option value="direct">Direct — tap where you point</option><option value="trackpad">Trackpad — precise pointer</option></select></label>}
         {viewMode !== 'normal' && <button disabled={status === 'idle'} onClick={disconnect}>Disconnect</button>}
         <button onClick={signOut}><LogOut className="icon" />Sign out</button>
         <span className="transport-note"><Shield className="icon" />{secure ? 'HTTPS connection.' : 'HTTP connection — use a trusted VPN or switch to HTTPS.'} Keep port 8787 private. No audio is transmitted.</span>
@@ -743,7 +932,7 @@ function App() {
       <div className="toolbar-group keys" aria-label="Remote keys">
         {hostPlatform === 'darwin' && <button disabled={status !== 'connected'} aria-label="Fn (next key)" aria-pressed={fnArmed} className={fnArmed ? 'selected' : ''} onPointerDown={(event) => { if (mobileKeys) event.preventDefault(); }} onClick={() => { toggleFn(); if (!mobileKeys) (videoPlayback === 'mse' ? mediaRef.current : canvasRef.current)?.focus({ preventScroll: true }); }}>Fn</button>}
         {(Object.keys(videoModifierCodes) as ModifierKey[]).map((name) => <button disabled={status !== 'connected'} aria-label={name === 'Command' && hostPlatform === 'win32' ? 'Windows' : name} aria-pressed={modifiers.includes(name)} className={modifiers.includes(name) ? 'selected' : ''} onPointerDown={(event) => { if (mobileKeys) event.preventDefault(); }} onClick={() => toggleModifier(name)} key={name}>{name === 'Command' ? hostPlatform === 'win32' ? 'Win' : '⌘' : name === 'Option' ? '⌥' : name === 'Control' ? '⌃' : '⇧'}</button>)}
-        {(['Escape', 'Tab', 'Return', 'Backspace'] as const).map((name) => <button disabled={status !== 'connected'} aria-label={name} onPointerDown={(event) => { if (mobileKeys) event.preventDefault(); }} onClick={() => sendKey(name)} key={name}>{name === 'Escape' ? 'Esc' : name === 'Return' ? '↵' : name === 'Backspace' ? '⌫' : 'Tab'}</button>)}
+        {toolbarKeys.map(([name, label]) => <button disabled={status !== 'connected'} aria-label={name === 'Left' || name === 'Up' || name === 'Right' || name === 'Down' ? `Arrow ${name}` : name} onPointerDown={(event) => { if (mobileKeys) event.preventDefault(); }} onClick={() => sendKey(name)} key={name}>{label}</button>)}
       </div>
       </div>
     </nav>
@@ -767,6 +956,8 @@ function App() {
         <p className="quality-note">{qualityLabel(draftQuality)} · {qualityBitrate[draftQuality]} target. Never upscaled beyond your display; rates are targets, not guarantees. 4K60 needs a GPU encoder on Windows and may fall back to a lower rate on older Macs. No audio is transmitted.</p>
         <div className="advanced">
           <p className="eyebrow">&gt; advanced</p>
+          <label className="switch-row"><span><strong>Lowest latency</strong><small>Keeps almost no jitter buffer, so input feels instant on a steady LAN. Turn off over tunnels or weak Wi‑Fi for smoother motion. Applies immediately.</small></span>
+            <input type="checkbox" role="switch" className="switch" checked={latencyMode === 'low'} onChange={(event) => changeLatency(event.target.checked ? 'low' : 'balanced')} /></label>
           <label className="switch-row"><span><strong>Stats for nerds</strong><small>Live codec, bitrate, frame rate, round-trip time and buffer telemetry. Off by default; saved only in this browser.</small></span>
             <input type="checkbox" role="switch" className="switch" checked={nerdStatsAllowed} onChange={(event) => allowNerdStats(event.target.checked)} /></label>
         </div>
@@ -784,7 +975,7 @@ function App() {
         onKeyDown={(event) => { if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === 'Backspace' || event.key === 'Enter') { event.preventDefault(); sendKey(event.key === 'Backspace' ? 'Backspace' : 'Return', false); } }} />
       <button onClick={() => { inputRef.current?.blur(); setMobileKeys(false); keyboardButtonRef.current?.focus({ preventScroll: true }); }}>Done</button>
     </div>
-    <p className="gesture-help">Touch: tap to click · slide to drag · two fingers to scroll · two-finger tap to right-click</p>
+    <p className="gesture-help">{touchMode === 'trackpad' ? 'Slide = move pointer · tap = click · hold, then slide = drag' : 'Tap = click · slide = drag'} · long-press = right-click · two fingers = scroll · pinch = zoom</p>
   </main>;
 }
 

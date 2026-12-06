@@ -1,6 +1,8 @@
 import { parseServerStats, type ServerStats, type VideoStats } from './stats';
 
 export type Quality = '720p30' | '1080p24' | '1080p30' | '1080p60' | '2160p24' | '2160p30' | '2160p60';
+/** balanced: absorb tunnel/Wi-Fi jitter (up to 250 ms); low: keep at most ~1.5 frames of cushion for a steady LAN. */
+export type LatencyMode = 'balanced' | 'low';
 
 /** Same codec, profile, tier and constraints; only the level (5.0–5.2) may differ from what was negotiated. */
 export function sameCodecFamily(expected: string | undefined, actual: unknown): actual is string {
@@ -17,6 +19,7 @@ type Playback = 'canvas' | 'mse';
 // buffer shrinks again.
 const MAX_PLAYOUT_MS = 250;
 const PLAYOUT_HOLD_MS = 5000;
+const LOW_LATENCY_HOLD_MS = 1500;
 type StreamInfo = { codec: Codec; codecString: string; width: number; height: number; fps?: number; format?: string; encoder?: string };
 /** Remote pointer shape: a PNG at `scale` device pixels per CSS pixel, hotspot in CSS pixels. */
 export type RemoteCursor = { image: string; x: number; y: number; scale: number };
@@ -61,6 +64,7 @@ export class VideoClient {
   private encoder?: string;
   private playback: Playback = 'canvas';
   private flowPaused = false;
+  private backgroundPaused = false;
   private startupTimer?: ReturnType<typeof setTimeout>;
   private mediaErrorHandler?: () => void;
   private heartbeat?: ReturnType<typeof setInterval>;
@@ -117,6 +121,13 @@ export class VideoClient {
 
   /** Called when the host reports a new pointer shape (local-cursor streams only). */
   onCursor?: (cursor: RemoteCursor) => void;
+  /** Jitter cushion for canvas playout and the MSE live edge; may be changed while streaming. */
+  latencyMode: LatencyMode = 'balanced';
+  private context?: CanvasRenderingContext2D | null;
+
+  private get maxPlayoutMs(): number {
+    return this.latencyMode === 'low' ? Math.min(MAX_PLAYOUT_MS, Math.round(1500 / this.fps)) : MAX_PLAYOUT_MS;
+  }
 
   get activeCodec(): Codec | undefined { return this.codec; }
   get renderMode(): Playback { return this.playback; }
@@ -138,7 +149,7 @@ export class VideoClient {
       decoderResets: this.decoderResets, decodeQueue: this.decoder?.decodeQueueSize ?? 0,
       playoutMs: this.playoutBase === undefined ? 0 : Math.round(this.playoutSpread), framesLate: this.framesLate,
       bufferedSec, queuedBytes: this.queuedBytes,
-      rttMs: this.rttMs, rttMinMs: this.rttMinMs, uplinkBuffered: this.ws?.bufferedAmount ?? 0, inputsSent: this.inputsSent, flowPaused: this.flowPaused,
+      rttMs: this.rttMs, rttMinMs: this.rttMinMs, uplinkBuffered: this.ws?.bufferedAmount ?? 0, inputsSent: this.inputsSent, flowPaused: this.flowPaused || this.backgroundPaused,
       server: this.serverStats,
     };
   }
@@ -382,8 +393,22 @@ export class VideoClient {
     if (this.flowPaused && this.queuedBytes < 512 * 1024) {
       this.flowPaused = false;
       this.waitingForKey = true;
-      this.sendImmediate({ type: 'flow', paused: false });
+      if (!this.backgroundPaused) this.sendImmediate({ type: 'flow', paused: false });
     }
+  }
+
+  /**
+   * Page hidden: ask the gateway to stop forwarding frames (the existing flow control; it then waits for a keyframe on
+   * resume). Visible again: drop what is still buffered and restart on that keyframe.
+   */
+  setBackground(hidden: boolean): void {
+    if (this.stopped || !this.ready || hidden === this.backgroundPaused) return;
+    this.backgroundPaused = hidden;
+    if (hidden) { this.sendImmediate({ type: 'flow', paused: true }); return; }
+    this.waitingForKey = true;
+    if (this.playback === 'canvas') this.resetPlayout();
+    else void this.video?.play().catch(() => undefined);
+    if (!this.flowPaused) this.sendImmediate({ type: 'flow', paused: false });
   }
 
   private trimMseBuffer(source: SourceBuffer): void {
@@ -394,10 +419,11 @@ export class VideoClient {
     // rate drains the buffer and playback stalls (fps drops to 0, then recovers), a little over builds input lag.
     // Steer the speed around a small cushion instead of only ever speeding up; seek only when far behind.
     const frame = 1 / this.fps;
-    const target = Math.max(0.05, 3 * frame);
+    const low = this.latencyMode === 'low';
+    const target = low ? Math.max(0.034, 2 * frame) : Math.max(0.05, 3 * frame);
     const lag = end - video.currentTime;
     let rate = video.playbackRate;
-    if (lag > Math.max(0.5, 15 * frame)) {
+    if (lag > (low ? Math.max(0.25, 8 * frame) : Math.max(0.5, 15 * frame))) {
       video.currentTime = Math.max(0, end - target);
       rate = 1;
     } else {
@@ -458,9 +484,10 @@ export class VideoClient {
     const elapsed = now - this.lastArrival;
     this.lastArrival = now;
     const over = this.playoutBase === undefined ? 0 : delay - this.playoutBase;
+    const maxPlayout = this.maxPlayoutMs;
     this.jitterPeakMs = Math.max(this.jitterPeakMs, over);
     // Frames dropped upstream shift the host clock: every later frame is late beyond the cap and would go unpaced.
-    this.playoutLate = over > MAX_PLAYOUT_MS ? this.playoutLate + 1 : 0;
+    this.playoutLate = over > maxPlayout ? this.playoutLate + 1 : 0;
     if (this.playoutBase === undefined || over > 1000 || this.playoutLate > this.fps / 2) {
       // First frame, a long gap, or half a second of persistently late frames: restart the estimate at this frame.
       this.playoutLate = 0;
@@ -471,14 +498,15 @@ export class VideoClient {
       // The fastest arrival, slowly forgotten (2 ms/s) so a lasting latency rise is absorbed without a step. A new
       // fastest arrival keeps the absolute offset: the frames that defined the spread were still that late.
       const base = this.playoutBase + elapsed * 0.002;
-      if (delay < base) this.playoutSpread = Math.max(0, Math.min(MAX_PLAYOUT_MS, this.playoutSpread + this.playoutBase - delay));
+      if (delay < base) this.playoutSpread = Math.max(0, Math.min(maxPlayout, this.playoutSpread + this.playoutBase - delay));
       this.playoutBase = Math.min(delay, base);
       // The spread jumps up to cover a late frame and holds that peak for a while: tunnel stalls and keyframes recur
       // every few seconds, and a buffer that had already shrunk again would stutter on each one. Then it eases down
       // at 10 ms/s, an invisible 1 % speed-up.
       const sample = delay - this.playoutBase;
-      if (sample >= this.playoutSpread) { this.playoutSpread = Math.min(MAX_PLAYOUT_MS, sample); this.playoutPeakAt = now; }
-      else if (now - this.playoutPeakAt > PLAYOUT_HOLD_MS) this.playoutSpread = Math.max(sample, this.playoutSpread - elapsed * 0.01);
+      if (sample >= this.playoutSpread) { this.playoutSpread = Math.min(maxPlayout, sample); this.playoutPeakAt = now; }
+      else if (this.playoutSpread > maxPlayout) this.playoutSpread = maxPlayout; // switched to low latency mid-stream
+      else if (now - this.playoutPeakAt > (this.latencyMode === 'low' ? LOW_LATENCY_HOLD_MS : PLAYOUT_HOLD_MS)) this.playoutSpread = Math.max(sample, this.playoutSpread - elapsed * 0.01);
     }
     this.playout.push({ chunk, due: media + this.playoutBase + this.playoutSpread });
     if (!this.playoutTimer) this.pumpPlayout();
@@ -514,8 +542,9 @@ export class VideoClient {
     }
     if (this.framesRendered) this.longestRenderGap = Math.max(this.longestRenderGap, now - this.lastRenderAt);
     this.lastRenderAt = now;
-    // desynchronized: draw straight to the screen instead of waiting for the next compositor frame.
-    const context = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
+    // desynchronized: draw straight to the screen instead of waiting for the next compositor frame. Looked up once:
+    // the context is per canvas and survives size changes.
+    const context = this.context ??= this.canvas.getContext('2d', { alpha: false, desynchronized: true });
     if (context) context.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
     frame.close();
     this.framesRendered++;
